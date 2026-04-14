@@ -22,8 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Literal, cast
@@ -33,6 +33,7 @@ import click
 import fitz
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from pyzotero import zotero
 
 LOGGER = logging.getLogger("arxiv_queue")
 USER_AGENT = "arxiv-queue/0.1 (+https://github.com/alexdong/arxiv-queue)"
@@ -45,6 +46,7 @@ LEGACY_ARXIV_ID_RE = re.compile(
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(?P<body>\{.*\})\s*```", re.DOTALL)
 BEDROCK_PDF_PAGE_LIMIT = 100
 
+type PaperSourceKind = Literal["arxiv", "zotero"]
 type VisualKind = Literal["figure", "table"]
 type JsonObject = dict[str, object]
 type State = dict[str, JsonObject]
@@ -58,6 +60,10 @@ class AppConfig:
     pdf_dir: Path
     summary_dir: Path
     state_path: Path
+    zotero_user_id: str | None
+    zotero_api_key: str | None
+    zotero_library_type: str
+    zotero_recent_hours: int
     resend_api_key: str
     resend_from_email: str
     resend_reply_to_email: str | None
@@ -71,13 +77,22 @@ class AppConfig:
 
 
 @dataclass(slots=True)
+class PaperLink:
+    label: str
+    url: str
+
+
+@dataclass(slots=True)
 class PaperRecord:
-    """One discovered arXiv paper and its local output paths."""
+    """One discovered paper and its local output paths."""
 
     identifier: str
-    pdf_url: str
+    source_kind: PaperSourceKind
     pdf_path: Path
     summary_path: Path
+    pdf_url: str | None = None
+    zotero_attachment_key: str | None = None
+    links: list[PaperLink] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -298,6 +313,10 @@ def _build_config(recipient_email: str) -> AppConfig:
     state_path = Path(
         os.environ.get("ARXIV_QUEUE_STATE_PATH", ft_root / "arxiv-queue-state.json")
     ).expanduser()
+    zotero_user_id = os.environ.get("ZOTERO_USER_ID")
+    zotero_api_key = os.environ.get("ZOTERO_API_KEY")
+    zotero_library_type = os.environ.get("ZOTERO_LIBRARY_TYPE", "user")
+    zotero_recent_hours = int(os.environ.get("ZOTERO_RECENT_HOURS", "24"))
     resend_api_key = os.environ["RESEND_API_KEY"]
     resend_from_email = os.environ["RESEND_FROM_EMAIL"]
     resend_reply_to_email = os.environ.get("RESEND_REPLY_TO_EMAIL")
@@ -312,6 +331,10 @@ def _build_config(recipient_email: str) -> AppConfig:
         pdf_dir=pdf_dir,
         summary_dir=summary_dir,
         state_path=state_path,
+        zotero_user_id=zotero_user_id,
+        zotero_api_key=zotero_api_key,
+        zotero_library_type=zotero_library_type,
+        zotero_recent_hours=zotero_recent_hours,
         resend_api_key=resend_api_key,
         resend_from_email=resend_from_email,
         resend_reply_to_email=resend_reply_to_email,
@@ -361,7 +384,25 @@ def _extract_arxiv_identifier(url: str) -> str | None:
     return None
 
 
-def _discover_papers(config: AppConfig) -> list[PaperRecord]:
+def _arxiv_paper_record(config: AppConfig, identifier: str) -> PaperRecord:
+    pdf_url = f"https://arxiv.org/pdf/{identifier}"
+    return PaperRecord(
+        identifier=identifier,
+        source_kind="arxiv",
+        pdf_path=config.pdf_dir / f"{identifier}.pdf",
+        summary_path=config.summary_dir / f"{identifier}.html",
+        pdf_url=pdf_url,
+        links=[
+            PaperLink(label="Open PDF", url=pdf_url),
+            PaperLink(
+                label="Open Abstract",
+                url=f"https://arxiv.org/abs/{identifier}",
+            ),
+        ],
+    )
+
+
+def _discover_arxiv_papers(config: AppConfig) -> dict[str, PaperRecord]:
     """Scan exported markdown files and collapse repeated arXiv links."""
 
     papers: dict[str, PaperRecord] = {}
@@ -377,16 +418,135 @@ def _discover_papers(config: AppConfig) -> list[PaperRecord]:
             identifier = _extract_arxiv_identifier(url)
             if identifier is None:
                 continue
-            papers.setdefault(
-                identifier,
-                PaperRecord(
-                    identifier=identifier,
-                    pdf_url=f"https://arxiv.org/pdf/{identifier}",
-                    pdf_path=config.pdf_dir / f"{identifier}.pdf",
-                    summary_path=config.summary_dir / f"{identifier}.html",
+            papers.setdefault(identifier, _arxiv_paper_record(config, identifier))
+    LOGGER.info("Discovered %s unique arXiv papers.", len(papers))
+    return papers
+
+
+def _zotero_client(config: AppConfig) -> zotero.Zotero | None:
+    if not config.zotero_user_id or not config.zotero_api_key:
+        return None
+    LOGGER.info(
+        "Connecting to Zotero %s library %s.",
+        config.zotero_library_type,
+        config.zotero_user_id,
+    )
+    return zotero.Zotero(
+        config.zotero_user_id,
+        config.zotero_library_type,
+        config.zotero_api_key,
+    )
+
+
+def _parse_zotero_datetime(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+
+def _paper_links(*links: tuple[str, str | None]) -> list[PaperLink]:
+    return [
+        PaperLink(label=label, url=url)
+        for label, url in links
+        if isinstance(url, str) and url
+    ]
+
+
+def _discover_zotero_papers(
+    config: AppConfig,
+    zot: zotero.Zotero | None,
+) -> dict[str, PaperRecord]:
+    papers: dict[str, PaperRecord] = {}
+    if zot is None:
+        LOGGER.info("Skipping Zotero discovery because credentials are not configured.")
+        return papers
+    cutoff = datetime.now(tz=UTC) - timedelta(hours=config.zotero_recent_hours)
+    LOGGER.info(
+        "Scanning Zotero for top-level items added since %s.",
+        cutoff.isoformat(),
+    )
+    start = 0
+    while True:
+        items = zot.top(limit=100, start=start, sort="dateAdded", direction="desc")
+        if not items:
+            break
+        reached_older_items = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            data = item.get("data")
+            if not isinstance(data, dict):
+                continue
+            raw_date_added = data.get("dateAdded")
+            if not isinstance(raw_date_added, str):
+                continue
+            date_added = _parse_zotero_datetime(raw_date_added)
+            if date_added < cutoff:
+                reached_older_items = True
+                break
+            item_key = data.get("key")
+            if not isinstance(item_key, str) or not item_key:
+                continue
+            children = zot.children(item_key)
+            attachment_key: str | None = None
+            for child in children:
+                if not isinstance(child, dict):
+                    continue
+                child_data = child.get("data")
+                if not isinstance(child_data, dict):
+                    continue
+                if child_data.get("itemType") != "attachment":
+                    continue
+                if child_data.get("contentType") != "application/pdf":
+                    continue
+                raw_attachment_key = child_data.get("key")
+                if isinstance(raw_attachment_key, str) and raw_attachment_key:
+                    attachment_key = raw_attachment_key
+                    break
+            if attachment_key is None:
+                continue
+            zotero_item_url: str | None = None
+            links = item.get("links")
+            if isinstance(links, dict):
+                alternate = links.get("alternate")
+                if isinstance(alternate, dict):
+                    raw_href = alternate.get("href")
+                    if isinstance(raw_href, str) and raw_href:
+                        zotero_item_url = raw_href
+            source_url = data.get("url")
+            if not isinstance(source_url, str):
+                source_url = None
+            identifier = f"zotero-{item_key}"
+            papers[identifier] = PaperRecord(
+                identifier=identifier,
+                source_kind="zotero",
+                pdf_path=config.pdf_dir / f"{identifier}.pdf",
+                summary_path=config.summary_dir / f"{identifier}.html",
+                zotero_attachment_key=attachment_key,
+                links=_paper_links(
+                    ("Open Zotero Item", zotero_item_url),
+                    (
+                        "Open Source",
+                        source_url if source_url != zotero_item_url else None,
+                    ),
                 ),
             )
-    LOGGER.info("Discovered %s unique arXiv papers.", len(papers))
+        if reached_older_items:
+            break
+        start += len(items)
+    LOGGER.info(
+        "Discovered %s recent Zotero PDFs from the last %s hours.",
+        len(papers),
+        config.zotero_recent_hours,
+    )
+    return papers
+
+
+def _discover_papers(
+    config: AppConfig,
+    zot: zotero.Zotero | None,
+) -> list[PaperRecord]:
+    papers = _discover_arxiv_papers(config)
+    papers.update(_discover_zotero_papers(config, zot))
+    LOGGER.info("Discovered %s total papers.", len(papers))
     return sorted(papers.values(), key=lambda paper: paper.identifier)
 
 
@@ -401,19 +561,38 @@ def _download_bytes(url: str, *, content_type: str | None = None) -> bytes:
         return response.read()
 
 
-def _download_pdf(paper: PaperRecord, *, force: bool) -> None:
+def _download_pdf(
+    config: AppConfig,
+    paper: PaperRecord,
+    *,
+    force: bool,
+    zot: zotero.Zotero | None,
+) -> None:
     if paper.pdf_path.exists() and not force:
         LOGGER.info("Using cached PDF for %s.", paper.identifier)
         return
-    LOGGER.info("Downloading PDF for %s from %s.", paper.identifier, paper.pdf_url)
-    pdf_bytes: bytes | None = None
-    for url in (paper.pdf_url, f"{paper.pdf_url}.pdf"):
-        try:
-            pdf_bytes = _download_bytes(url, content_type="application/pdf")
-            break
-        except urllib.error.HTTPError:
-            continue
-    assert pdf_bytes is not None, f"Could not download PDF for {paper.identifier}."
+    if paper.source_kind == "zotero":
+        assert zot is not None, "Zotero client is required for Zotero downloads."
+        assert paper.zotero_attachment_key is not None, (
+            f"Missing Zotero attachment key for {paper.identifier}."
+        )
+        LOGGER.info(
+            "Downloading Zotero PDF for %s from attachment %s.",
+            paper.identifier,
+            paper.zotero_attachment_key,
+        )
+        pdf_bytes = cast(bytes, zot.file(paper.zotero_attachment_key))
+    else:
+        assert paper.pdf_url is not None, f"Missing PDF URL for {paper.identifier}."
+        LOGGER.info("Downloading PDF for %s from %s.", paper.identifier, paper.pdf_url)
+        pdf_bytes: bytes | None = None
+        for url in (paper.pdf_url, f"{paper.pdf_url}.pdf"):
+            try:
+                pdf_bytes = _download_bytes(url, content_type="application/pdf")
+                break
+            except urllib.error.HTTPError:
+                continue
+        assert pdf_bytes is not None, f"Could not download PDF for {paper.identifier}."
     paper.pdf_path.write_bytes(pdf_bytes)
     LOGGER.info("Wrote %s.", paper.pdf_path)
 
@@ -1140,6 +1319,15 @@ def _render_summary_html(
         page_number: f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
         for page_number, image_bytes in page_images.items()
     }
+    source_suffix = (
+        f" · arXiv {escape(paper.identifier)}"
+        if paper.source_kind == "arxiv"
+        else f" · {escape(paper.identifier)}"
+    )
+    link_buttons = "".join(
+        f'<a class="button" href="{escape(link.url)}">{escape(link.label)}</a>'
+        for link in paper.links
+    )
     content = _render_summary_sections(
         summary,
         image_sources,
@@ -1150,7 +1338,7 @@ def _render_summary_html(
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{escape(summary.title)} · arXiv {escape(paper.identifier)}</title>
+    <title>{escape(summary.title)}{source_suffix}</title>
     <style>
       @import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:wght@400;500;600;700&display=swap");
       :root {{
@@ -1294,12 +1482,7 @@ def _render_summary_html(
   </head>
   <body>
     <main>
-      <div class="top-links">
-        <a class="button" href="{escape(paper.pdf_url)}">Open PDF</a>
-        <a class="button" href="https://arxiv.org/abs/{escape(paper.identifier)}">
-          Open Abstract
-        </a>
-      </div>
+      <div class="top-links">{link_buttons}</div>
       {content}
     </main>
   </body>
@@ -1337,6 +1520,18 @@ def _render_email_html(
         "color:#3b342d;"
         "text-decoration:none;"
         "font:600 14px/1.2 Arial,sans-serif;"
+    )
+    link_styles = [primary_button_style, secondary_button_style]
+    link_buttons = "".join(
+        f"""
+        <a
+          href="{escape(link.url)}"
+          style="{link_styles[min(index, len(link_styles) - 1)]}"
+        >
+          {escape(link.label)}
+        </a>
+        """
+        for index, link in enumerate(paper.links)
     )
     content = _render_summary_sections(
         summary,
@@ -1417,18 +1612,7 @@ def _render_email_html(
         }}
       </style>
       <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px;">
-        <a
-          href="{escape(paper.pdf_url)}"
-          style="{primary_button_style}"
-        >
-          Open PDF
-        </a>
-        <a
-          href="https://arxiv.org/abs/{escape(paper.identifier)}"
-          style="{secondary_button_style}"
-        >
-          Open Abstract
-        </a>
+        {link_buttons}
       </div>
       {content}
     </div>
@@ -1533,11 +1717,12 @@ def main(
     config = _build_config(recipient)
     for directory in (config.markdown_root, config.pdf_dir, config.summary_dir):
         directory.mkdir(parents=True, exist_ok=True)
+    zot = _zotero_client(config)
     if not skip_sync:
         for command in (["ft", "sync"], ["ft", "md"]):
             LOGGER.info("Running `%s`.", " ".join(command))
             subprocess.run(command, cwd=Path(__file__).resolve().parent, check=True)
-    papers = _discover_papers(config)
+    papers = _discover_papers(config, zot)
     if limit is not None:
         papers = papers[:limit]
         LOGGER.info("Limiting run to %s papers.", len(papers))
@@ -1547,7 +1732,7 @@ def main(
     client = _bedrock_client(config)
     for paper_index, paper in enumerate(papers):
         LOGGER.info("Processing %s.", paper.identifier)
-        _download_pdf(paper, force=force_download)
+        _download_pdf(config, paper, force=force_download, zot=zot)
         paper_entry = paper_entries.setdefault(paper.identifier, {})
         assert isinstance(paper_entry, dict), "Per-paper state must be a JSON object."
         paper_entry = cast(JsonObject, paper_entry)

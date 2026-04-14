@@ -1,16 +1,18 @@
 # arxiv-queue
 
-`arxiv-queue` turns Field Theory arXiv bookmarks into readable HTML emails.
+`arxiv-queue` turns Field Theory arXiv bookmarks and recent Zotero PDFs into
+readable HTML emails.
 
 The pipeline:
 
 1. Runs `ft sync` and `ft md`.
 2. Scans `~/.ft-bookmarks/md/` for `arxiv.org` links.
-3. Downloads each paper PDF into `~/.ft-bookmarks/pdf/`.
-4. Summarizes each paper with Claude Opus 4.6 on Bedrock.
-5. Adds an undergraduate-level `Key Concepts` section and a short YouTube explainer.
-6. Writes a standalone HTML summary into `~/.ft-bookmarks/summaries/`.
-7. Emails one paper per message through Resend, with the PDF attached.
+3. Scans Zotero for top-level items added in the last 24 hours that have PDF attachments.
+4. Downloads each paper PDF into `~/.ft-bookmarks/pdf/`.
+5. Summarizes each paper with Claude Opus 4.6 on Bedrock.
+6. Adds an undergraduate-level `Key Concepts` section and a short YouTube explainer.
+7. Writes a standalone HTML summary into `~/.ft-bookmarks/summaries/`.
+8. Emails one paper per message through Resend, with the PDF attached.
 
 The implementation lives in [main.py](./main.py). Architectural details are in
 [ARCHITECTURE.md](./ARCHITECTURE.md).
@@ -30,6 +32,8 @@ AWS_BEDROCK_ACCESS_KEY_ID=...
 AWS_BEDROCK_SECRET_ACCESS_KEY=...
 RESEND_API_KEY=...
 RESEND_FROM_EMAIL=...
+ZOTERO_API_KEY=...
+ZOTERO_USER_ID=...
 ```
 
 Optional `.env` keys:
@@ -43,6 +47,8 @@ BEDROCK_REGION=us-east-1
 BEDROCK_MODEL_ID=global.anthropic.claude-opus-4-6-v1
 RESEND_REPLY_TO_EMAIL=...
 RESEND_SEND_DELAY_SECONDS=120
+ZOTERO_LIBRARY_TYPE=user
+ZOTERO_RECENT_HOURS=24
 FT_BOOKMARKS_DIR=~/.ft-bookmarks
 FT_MD_DIR=~/.ft-bookmarks/md
 FT_PDF_DIR=~/.ft-bookmarks/pdf
@@ -87,6 +93,13 @@ Local outputs:
 State is used for resume and dedupe. A paper is skipped for email only when it
 has an `emailed_at` timestamp in state. A cached PDF or cached HTML summary does
 not suppress email by itself.
+
+Zotero scope:
+
+- the script only scans top-level Zotero items added in the last
+  `ZOTERO_RECENT_HOURS`
+- only items with a PDF attachment are included
+- the same summary/email pipeline is then reused
 
 Current per-paper state fields:
 

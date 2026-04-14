@@ -8,6 +8,7 @@ dependencies = [
     "boto3>=1.40.59",
     "click>=8.1.7",
     "pymupdf>=1.26.5",
+    "pyzotero>=1.6.11",
 ]
 
 [tool.ruff]

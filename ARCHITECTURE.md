@@ -22,8 +22,9 @@ The top-level control flow is in `main()`:
 2. Ensure local output directories exist.
 3. Optionally run `ft sync` and `ft md`.
 4. Discover arXiv links from exported markdown.
-5. Load persistent state from `arxiv-queue-state.json`.
-6. For each discovered paper:
+5. Discover recent Zotero items with PDF attachments.
+6. Load persistent state from `arxiv-queue-state.json`.
+7. For each discovered paper:
    - download the PDF if missing or forced
    - summarize with Bedrock if the HTML summary is missing or forced
    - send email if `emailed_at` is absent or email is forced
@@ -49,24 +50,41 @@ Config is built once at startup by `_build_config()`.
 
 ### Discovery
 
-`_discover_papers()` scans `~/.ft-bookmarks/md/` recursively for markdown files,
-extracts URLs, normalizes arXiv identifiers, and creates one `PaperRecord` per
-unique paper.
+`_discover_papers()` merges two sources into a single `PaperRecord` list:
+
+- arXiv links discovered from exported markdown
+- Zotero top-level items added in the last `ZOTERO_RECENT_HOURS`
 
 Important property:
 
 - repeated links across multiple tweets or markdown files collapse into a single
   paper entry
+- recent Zotero items join the same downstream workflow instead of using a
+  separate sender or summarizer
+
+### Zotero Discovery
+
+Zotero access is handled through `pyzotero`.
+
+The discovery pass:
+
+- connects to the configured `user` library by default
+- sorts top-level items by `dateAdded`
+- stops scanning once items are older than the configured cutoff
+- keeps only items that have at least one PDF attachment child
+
+The chosen PDF attachment is downloaded later and then treated like any other
+paper in the queue.
 
 ### Download
 
-`_download_pdf()` fetches the paper from `https://arxiv.org/pdf/<id>` and caches
-it under `~/.ft-bookmarks/pdf/`.
+`_download_pdf()` fetches the paper and caches it under `~/.ft-bookmarks/pdf/`.
 
 Behavior:
 
 - if the PDF already exists and `--force-download` is not set, it is reused
-- the code retries both the bare PDF URL and the `.pdf` suffix variant
+- arXiv downloads use the public `https://arxiv.org/pdf/<id>` endpoint
+- Zotero downloads use the selected attachment key via `pyzotero.file()`
 
 ### Summarization
 
