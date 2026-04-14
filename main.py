@@ -31,6 +31,7 @@ import boto3
 import click
 import fitz
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 LOGGER = logging.getLogger("arxiv_queue")
 USER_AGENT = "arxiv-queue/0.1 (+https://github.com/alexdong/arxiv-queue)"
@@ -41,6 +42,7 @@ LEGACY_ARXIV_ID_RE = re.compile(
     re.IGNORECASE,
 )
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(?P<body>\{.*\})\s*```", re.DOTALL)
+BEDROCK_PDF_PAGE_LIMIT = 100
 
 type VisualKind = Literal["figure", "table"]
 type JsonObject = dict[str, object]
@@ -449,13 +451,40 @@ def _bedrock_client(config: AppConfig):
     )
 
 
+def _bedrock_pdf_bytes(
+    pdf_path: Path,
+    *,
+    max_pages: int = BEDROCK_PDF_PAGE_LIMIT,
+) -> bytes:
+    """Trim oversized PDFs to Bedrock's page limit before upload."""
+
+    assert max_pages > 0, "max_pages must be positive."
+    document = fitz.open(pdf_path)
+    if document.page_count <= max_pages:
+        document.close()
+        return pdf_path.read_bytes()
+    LOGGER.info(
+        "Trimming %s from %s to first %s pages for Bedrock.",
+        pdf_path.name,
+        document.page_count,
+        max_pages,
+    )
+    trimmed = fitz.open()
+    trimmed.insert_pdf(document, from_page=0, to_page=max_pages - 1)
+    pdf_bytes = trimmed.tobytes(garbage=3, deflate=True)
+    trimmed.close()
+    document.close()
+    return pdf_bytes
+
+
 def _candidate_pages(pdf_path: Path, *, limit: int = 4) -> list[CandidatePage]:
     """Pick a few likely figure/table pages to show the model."""
 
     LOGGER.info("Selecting candidate figure/table pages for %s.", pdf_path.name)
     document = fitz.open(pdf_path)
     scored_pages: list[tuple[int, int]] = []
-    for page_index in range(document.page_count):
+    score_page_count = min(document.page_count, BEDROCK_PDF_PAGE_LIMIT)
+    for page_index in range(score_page_count):
         page = document.load_page(page_index)
         text = cast(str, page.get_text("text"))
         lowered = text.lower()
@@ -482,8 +511,8 @@ def _candidate_pages(pdf_path: Path, *, limit: int = 4) -> list[CandidatePage]:
     ][:limit]
     if not chosen_indices:
         fallback_indices = {
-            min(1, document.page_count - 1),
-            max(0, document.page_count // 2),
+            min(1, score_page_count - 1),
+            max(0, score_page_count // 2),
         }
         chosen_indices = sorted(fallback_indices)[:limit]
     candidates: list[CandidatePage] = []
@@ -618,6 +647,10 @@ def _call_bedrock_json(
     ]
     raw_text = "".join(chunks).strip()
     return _parse_json_block(raw_text)
+
+
+def _bedrock_input_too_long(error: ClientError) -> bool:
+    return "Input is too long for requested model." in str(error)
 
 
 def _parse_json_block(raw_text: str) -> JsonObject:
@@ -776,35 +809,53 @@ def _explain_key_concepts(
     summary: PaperSummary,
 ) -> list[KeyConcept]:
     LOGGER.info("Explaining key concepts for %s with Bedrock.", paper.identifier)
-    pdf_bytes = paper.pdf_path.read_bytes()
     document_name = (
         f"paper-{paper.identifier}".replace("/", "-").replace(".", "-").strip("-")
     )
-    payload = _call_bedrock_json(
-        client=client,
-        model_id=config.bedrock_model_id,
-        system_prompt=(
-            "You explain difficult technical ideas accurately and simply. "
-            "Return compact JSON and never invent concepts that are not needed "
-            "for this paper."
-        ),
-        user_content=[
-            {"text": _concept_prompt()},
-            {
-                "text": (
-                    "Here is the existing structured paper summary for context:\n"
-                    f"{json.dumps(summary.as_json(), ensure_ascii=False)}"
-                )
-            },
-            {
-                "document": {
-                    "format": "pdf",
-                    "name": document_name,
-                    "source": {"bytes": pdf_bytes},
-                }
-            },
-        ],
-    )
+    payload: JsonObject | None = None
+    for max_pages in (100, 80, 64, 48, 32):
+        try:
+            payload = _call_bedrock_json(
+                client=client,
+                model_id=config.bedrock_model_id,
+                system_prompt=(
+                    "You explain difficult technical ideas accurately and simply. "
+                    "Return compact JSON and never invent concepts that are not needed "
+                    "for this paper."
+                ),
+                user_content=[
+                    {"text": _concept_prompt()},
+                    {
+                        "text": (
+                            "Here is the existing structured paper summary for "
+                            "context:\n"
+                            f"{json.dumps(summary.as_json(), ensure_ascii=False)}"
+                        )
+                    },
+                    {
+                        "document": {
+                            "format": "pdf",
+                            "name": document_name,
+                            "source": {
+                                "bytes": _bedrock_pdf_bytes(
+                                    paper.pdf_path,
+                                    max_pages=max_pages,
+                                )
+                            },
+                        }
+                    },
+                ],
+            )
+            break
+        except ClientError as error:
+            if not _bedrock_input_too_long(error) or max_pages == 32:
+                raise
+            LOGGER.info(
+                "Retrying concept pass for %s with first %s PDF pages.",
+                paper.identifier,
+                max_pages - 16,
+            )
+    assert payload is not None
     raw_concepts = payload.get("key_concepts", [])
     assert isinstance(raw_concepts, list), "key_concepts must be a list."
     concepts = [
@@ -824,47 +875,69 @@ def _summarize_paper(config: AppConfig, client, paper: PaperRecord) -> PaperSumm
     """Generate the main paper summary and its undergraduate concept primer."""
 
     LOGGER.info("Summarizing %s with Bedrock.", paper.identifier)
-    pdf_bytes = paper.pdf_path.read_bytes()
     candidate_pages = _candidate_pages(paper.pdf_path)
     document_name = (
         f"paper-{paper.identifier}".replace("/", "-").replace(".", "-").strip("-")
     )
-    user_content: list[JsonObject] = [
-        {"text": _summary_prompt()},
-        {
-            "document": {
-                "format": "pdf",
-                "name": document_name,
-                "source": {"bytes": pdf_bytes},
-            }
-        },
-    ]
-    for candidate in candidate_pages:
-        user_content.append(
+    payload: JsonObject | None = None
+    initial_page_budget = BEDROCK_PDF_PAGE_LIMIT - len(candidate_pages)
+    page_budgets = [initial_page_budget, 80, 64, 48, 32]
+    for max_pages in page_budgets:
+        if max_pages <= 0:
+            continue
+        user_content: list[JsonObject] = [
+            {"text": _summary_prompt()},
             {
-                "text": (
-                    "Candidate figure/table page "
-                    f"{candidate.page_number} from the paper."
-                )
-            }
-        )
-        user_content.append(
-            {
-                "image": {
-                    "format": "png",
-                    "source": {"bytes": candidate.png_bytes},
+                "document": {
+                    "format": "pdf",
+                    "name": document_name,
+                    "source": {
+                        "bytes": _bedrock_pdf_bytes(
+                            paper.pdf_path,
+                            max_pages=max_pages,
+                        )
+                    },
                 }
-            }
-        )
-    payload = _call_bedrock_json(
-        client=client,
-        model_id=config.bedrock_model_id,
-        system_prompt=(
-            "You are a careful research editor. Produce compact, accurate JSON and "
-            "never invent claims that are not in the paper."
-        ),
-        user_content=user_content,
-    )
+            },
+        ]
+        for candidate in candidate_pages:
+            user_content.append(
+                {
+                    "text": (
+                        "Candidate figure/table page "
+                        f"{candidate.page_number} from the paper."
+                    )
+                }
+            )
+            user_content.append(
+                {
+                    "image": {
+                        "format": "png",
+                        "source": {"bytes": candidate.png_bytes},
+                    }
+                }
+            )
+        try:
+            payload = _call_bedrock_json(
+                client=client,
+                model_id=config.bedrock_model_id,
+                system_prompt=(
+                    "You are a careful research editor. Produce compact, "
+                    "accurate JSON and "
+                    "never invent claims that are not in the paper."
+                ),
+                user_content=user_content,
+            )
+            break
+        except ClientError as error:
+            if not _bedrock_input_too_long(error) or max_pages == 32:
+                raise
+            LOGGER.info(
+                "Retrying summary for %s with first %s PDF pages.",
+                paper.identifier,
+                max_pages - 16,
+            )
+    assert payload is not None
     summary = PaperSummary.from_json(payload)
     if summary.word_count() > 1000:
         LOGGER.info(

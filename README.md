@@ -1,17 +1,26 @@
 # arxiv-queue
 
-`arxiv-queue` turns Field Theory bookmarks into emailed arXiv paper summaries.
+`arxiv-queue` turns Field Theory arXiv bookmarks into readable HTML emails.
 
-It runs `ft sync` and `ft md`, scans `~/.ft-bookmarks/md/` for `arxiv.org` links,
-downloads the referenced PDFs into `~/.ft-bookmarks/pdf/`, asks Claude Opus 4.6
-on Bedrock for a postgraduate-level rewrite, writes a readable standalone HTML
-summary into `~/.ft-bookmarks/summaries/`, and emails one HTML file per paper
-through Resend.
+The pipeline:
+
+1. Runs `ft sync` and `ft md`.
+2. Scans `~/.ft-bookmarks/md/` for `arxiv.org` links.
+3. Downloads each paper PDF into `~/.ft-bookmarks/pdf/`.
+4. Summarizes each paper with Claude Opus 4.6 on Bedrock.
+5. Adds an undergraduate-level `Key Concepts` section and a short YouTube explainer.
+6. Writes a standalone HTML summary into `~/.ft-bookmarks/summaries/`.
+7. Emails one paper per message through Resend, with the PDF attached.
+
+The implementation lives in [main.py](./main.py). Architectural details are in
+[ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ## Setup
 
+Install dependencies:
+
 ```bash
-uv sync
+uv sync --dev
 ```
 
 Required `.env` keys:
@@ -23,9 +32,13 @@ RESEND_API_KEY=...
 RESEND_FROM_EMAIL=...
 ```
 
-Optional overrides:
+Optional `.env` keys:
 
 ```bash
+AWS_BEDROCK_SESSION_TOKEN=...
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+AWS_SESSION_TOKEN=...
 BEDROCK_REGION=us-east-1
 BEDROCK_MODEL_ID=global.anthropic.claude-opus-4-6-v1
 RESEND_REPLY_TO_EMAIL=...
@@ -44,17 +57,73 @@ Run the full pipeline:
 uv run python main.py
 ```
 
-Useful options:
+Useful variants:
 
 ```bash
 uv run python main.py --skip-sync
 uv run python main.py --skip-email
-uv run python main.py --force-summary --force-email
+uv run python main.py --force-summary
+uv run python main.py --force-email
 uv run python main.py --limit 5
+uv run python main.py --recipient you@example.com
 ```
 
-The CLI defaults to emailing each summary to `me+daily_arxiv@alexdong.com`. Override that with:
+Default recipient:
+
+```text
+me+daily_arxiv@alexdong.com
+```
+
+## Output
+
+Local outputs:
+
+- Markdown source: `~/.ft-bookmarks/md/`
+- PDFs: `~/.ft-bookmarks/pdf/`
+- Standalone HTML summaries: `~/.ft-bookmarks/summaries/`
+- Persistent state: `~/.ft-bookmarks/arxiv-queue-state.json`
+
+State is used for resume and dedupe. A paper is skipped for email only when it
+has an `emailed_at` timestamp in state. A cached PDF or cached HTML summary does
+not suppress email by itself.
+
+Current per-paper state fields:
+
+- `summary_data`
+- `video_recommendation`
+- `emailed_at`
+- `email_error` only when the latest send failed
+
+## Daily Cron
+
+Example cron entry for a 5:00 AM daily run:
+
+```cron
+0 5 * * * PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd /path/to/arxiv-queue && /opt/homebrew/bin/uv run python main.py >> ~/.ft-bookmarks/arxiv-queue-cron.log 2>&1
+```
+
+This repo is currently installed with that shape of cron job locally. The log
+file is:
+
+```text
+~/.ft-bookmarks/arxiv-queue-cron.log
+```
+
+## Bedrock Constraints
+
+Bedrock imposes media limits on PDF uploads. The script now handles two common
+failure modes automatically:
+
+- If a PDF exceeds the 100-page limit, the uploaded copy is trimmed.
+- If the overall request is still too large for the model context window, the
+  script retries with progressively fewer PDF pages.
+
+This keeps long papers from aborting the entire queue.
+
+## Verification
 
 ```bash
-uv run python main.py --recipient you@example.com
+uv run ruff check .
+uv run pyrefly check .
+uv run python main.py --skip-sync --skip-email --limit 1
 ```
