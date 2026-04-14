@@ -42,6 +42,7 @@ AWS_SESSION_TOKEN=...
 BEDROCK_REGION=us-east-1
 BEDROCK_MODEL_ID=global.anthropic.claude-opus-4-6-v1
 RESEND_REPLY_TO_EMAIL=...
+RESEND_SEND_DELAY_SECONDS=120
 FT_BOOKMARKS_DIR=~/.ft-bookmarks
 FT_MD_DIR=~/.ft-bookmarks/md
 FT_PDF_DIR=~/.ft-bookmarks/pdf
@@ -92,7 +93,11 @@ Current per-paper state fields:
 - `summary_data`
 - `video_recommendation`
 - `emailed_at`
+- `resend_message_id`
 - `email_error` only when the latest send failed
+
+By default the sender sleeps 120 seconds between successful emails in a batch.
+Override that with `RESEND_SEND_DELAY_SECONDS`.
 
 ## Daily Cron
 

@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,6 +61,7 @@ class AppConfig:
     resend_api_key: str
     resend_from_email: str
     resend_reply_to_email: str | None
+    resend_send_delay_seconds: int
     recipient_email: str
     bedrock_region: str
     bedrock_model_id: str
@@ -299,6 +301,7 @@ def _build_config(recipient_email: str) -> AppConfig:
     resend_api_key = os.environ["RESEND_API_KEY"]
     resend_from_email = os.environ["RESEND_FROM_EMAIL"]
     resend_reply_to_email = os.environ.get("RESEND_REPLY_TO_EMAIL")
+    resend_send_delay_seconds = int(os.environ.get("RESEND_SEND_DELAY_SECONDS", "120"))
     bedrock_region = os.environ.get("BEDROCK_REGION") or "us-east-1"
     bedrock_model_id = os.environ.get(
         "BEDROCK_MODEL_ID",
@@ -312,6 +315,7 @@ def _build_config(recipient_email: str) -> AppConfig:
         resend_api_key=resend_api_key,
         resend_from_email=resend_from_email,
         resend_reply_to_email=resend_reply_to_email,
+        resend_send_delay_seconds=resend_send_delay_seconds,
         recipient_email=recipient_email,
         bedrock_region=bedrock_region,
         bedrock_model_id=bedrock_model_id,
@@ -1438,7 +1442,7 @@ def _send_email(
     paper: PaperRecord,
     summary: PaperSummary,
     video: VideoRecommendation | None,
-) -> None:
+) -> str:
     """Send one summary email with the source PDF attached."""
 
     LOGGER.info(
@@ -1471,12 +1475,17 @@ def _send_email(
     )
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
-            response.read()
+            body = response.read().decode()
     except urllib.error.HTTPError as error:
         body = error.read().decode(errors="replace")
         raise RuntimeError(
             f"Resend API request failed with {error.code}: {body}"
         ) from error
+    payload = json.loads(body)
+    assert isinstance(payload, dict), "Resend response must be a JSON object."
+    resend_message_id = payload.get("id")
+    assert isinstance(resend_message_id, str), "Resend response must include an id."
+    return resend_message_id
 
 @click.command()
 @click.option("--skip-sync", is_flag=True, help="Skip `ft sync` and `ft md`.")
@@ -1536,7 +1545,7 @@ def main(
     paper_entries = state["papers"]
     assert isinstance(paper_entries, dict), "State file must contain a `papers` object."
     client = _bedrock_client(config)
-    for paper in papers:
+    for paper_index, paper in enumerate(papers):
         LOGGER.info("Processing %s.", paper.identifier)
         _download_pdf(paper, force=force_download)
         paper_entry = paper_entries.setdefault(paper.identifier, {})
@@ -1576,14 +1585,28 @@ def main(
             LOGGER.info("Skipping email delivery for %s.", paper.identifier)
         elif force_email or not already_emailed:
             try:
-                _send_email(config, paper, summary, video)
+                resend_message_id = _send_email(config, paper, summary, video)
             except RuntimeError as error:
                 paper_entry["email_error"] = str(error)
                 _save_state(config.state_path, state)
                 raise
             paper_entry["emailed_at"] = datetime.now(tz=UTC).isoformat()
+            paper_entry["resend_message_id"] = resend_message_id
             paper_entry.pop("email_error", None)
-            LOGGER.info("Email delivered for %s.", paper.identifier)
+            LOGGER.info(
+                "Email delivered for %s with Resend id %s.",
+                paper.identifier,
+                resend_message_id,
+            )
+            if (
+                config.resend_send_delay_seconds > 0
+                and paper_index < len(papers) - 1
+            ):
+                LOGGER.info(
+                    "Sleeping %s seconds before the next paper.",
+                    config.resend_send_delay_seconds,
+                )
+                time.sleep(config.resend_send_delay_seconds)
         else:
             LOGGER.info(
                 "Skipping email for %s because it was already sent.", paper.identifier

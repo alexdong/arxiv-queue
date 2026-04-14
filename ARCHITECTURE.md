@@ -40,6 +40,7 @@ redoing already completed work.
 
 - local bookmark paths
 - Resend credentials
+- Resend pacing
 - recipient address
 - Bedrock region and model
 - AWS credentials
@@ -134,6 +135,10 @@ Current email format:
 - body is inline HTML, not an attachment
 - the paper PDF is attached
 - the YouTube explainer appears in `Key Concepts`
+- the successful Resend response ID is persisted in state
+
+The sender also sleeps between successful emails so large batches are less bursty
+by default.
 
 ## State Model
 
@@ -148,6 +153,7 @@ Each paper entry currently stores:
 - `summary_data`
 - `video_recommendation`
 - `emailed_at`
+- `resend_message_id`
 - `email_error` only when delivery fails
 
 The key behavior is:
