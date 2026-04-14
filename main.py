@@ -143,6 +143,34 @@ class KeyConcept:
 
 
 @dataclass(slots=True)
+class VideoRecommendation:
+    title: str
+    url: str
+    channel: str
+    duration_text: str
+    query: str
+
+    def as_json(self) -> JsonObject:
+        return {
+            "title": self.title,
+            "url": self.url,
+            "channel": self.channel,
+            "duration_text": self.duration_text,
+            "query": self.query,
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonObject) -> "VideoRecommendation":
+        return cls(
+            title=_json_string(payload, "title"),
+            url=_json_string(payload, "url"),
+            channel=_json_string(payload, "channel"),
+            duration_text=_json_string(payload, "duration_text"),
+            query=_json_string(payload, "query"),
+        )
+
+
+@dataclass(slots=True)
 class PaperSummary:
     title: str
     authors: list[str]
@@ -584,6 +612,27 @@ def _concept_prompt() -> str:
     )
 
 
+def _video_query_prompt() -> str:
+    return (
+        "You are choosing YouTube search queries for a short educational video.\n\n"
+        "Return JSON only. Do not wrap it in Markdown. Use this exact schema:\n"
+        "{\n"
+        '  "queries": [\n'
+        "    \"adam optimizer explained\",\n"
+        "    \"batch size in gradient descent explained\",\n"
+        "    \"gradient accumulation explained\"\n"
+        "  ]\n"
+        "}\n\n"
+        "Rules:\n"
+        "- Return exactly 3 search queries.\n"
+        "- The goal is to find a YouTube video under 15 minutes that explains "
+        "the basic idea behind the paper.\n"
+        "- Prefer broad educational queries over exact paper-title queries.\n"
+        "- Focus on the one or two central concepts a beginner needs first.\n"
+        "- Each query should be 3 to 8 words.\n"
+    )
+
+
 def _call_bedrock_json(
     *,
     client,
@@ -617,6 +666,145 @@ def _parse_json_block(raw_text: str) -> JsonObject:
     payload = json.loads(body)
     assert isinstance(payload, dict), "Model output must be a JSON object."
     return cast(JsonObject, payload)
+
+
+def _youtube_search_results_page(query: str) -> str:
+    encoded_query = urllib.parse.quote_plus(query)
+    url = f"https://www.youtube.com/results?search_query={encoded_query}"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read().decode("utf-8", errors="ignore")
+
+
+def _extract_yt_initial_data(page_html: str) -> JsonObject:
+    marker = "var ytInitialData = "
+    start = page_html.find(marker)
+    assert start != -1, "Could not find ytInitialData in YouTube search page."
+    start += len(marker)
+    end = page_html.find(";</script>", start)
+    assert end != -1, "Could not find end of ytInitialData script block."
+    payload = json.loads(page_html[start:end])
+    assert isinstance(payload, dict), "ytInitialData must be a JSON object."
+    return cast(JsonObject, payload)
+
+
+def _walk_json_objects(node: object) -> Iterable[JsonObject]:
+    if isinstance(node, dict):
+        yield cast(JsonObject, node)
+        for value in node.values():
+            yield from _walk_json_objects(value)
+        return
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk_json_objects(item)
+
+
+def _extract_text(node: object) -> str:
+    if isinstance(node, str):
+        return node
+    if not isinstance(node, dict):
+        return ""
+    simple_text = node.get("simpleText")
+    if isinstance(simple_text, str):
+        return simple_text
+    runs = node.get("runs")
+    if isinstance(runs, list):
+        parts = [
+            item.get("text", "")
+            for item in runs
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        return "".join(parts)
+    return ""
+
+
+def _parse_duration_seconds(duration_text: str) -> int | None:
+    parts = duration_text.split(":")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    values = [int(part) for part in parts]
+    if len(values) == 2:
+        minutes, seconds = values
+        return minutes * 60 + seconds
+    if len(values) == 3:
+        hours, minutes, seconds = values
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def _youtube_videos_for_query(query: str) -> list[VideoRecommendation]:
+    page_html = _youtube_search_results_page(query)
+    initial_data = _extract_yt_initial_data(page_html)
+    videos: list[VideoRecommendation] = []
+    for node in _walk_json_objects(initial_data):
+        renderer = node.get("videoRenderer")
+        if not isinstance(renderer, dict):
+            continue
+        title = _extract_text(renderer.get("title"))
+        length_text = _extract_text(renderer.get("lengthText"))
+        if not title or not length_text:
+            continue
+        duration_seconds = _parse_duration_seconds(length_text)
+        if duration_seconds is None or duration_seconds > 15 * 60:
+            continue
+        video_id = renderer.get("videoId")
+        if not isinstance(video_id, str) or not video_id:
+            continue
+        channel = _extract_text(renderer.get("ownerText"))
+        videos.append(
+            VideoRecommendation(
+                title=title,
+                url=f"https://www.youtube.com/watch?v={video_id}",
+                channel=channel,
+                duration_text=length_text,
+                query=query,
+            )
+        )
+    return videos
+
+
+def _build_video_queries(config: AppConfig, client, summary: PaperSummary) -> list[str]:
+    payload = _call_bedrock_json(
+        client=client,
+        model_id=config.bedrock_model_id,
+        system_prompt=(
+            "You pick high-signal YouTube search queries for short technical "
+            "explainers. Return JSON only."
+        ),
+        user_content=[
+            {"text": _video_query_prompt()},
+            {"text": json.dumps(summary.as_json(), ensure_ascii=False)},
+        ],
+    )
+    raw_queries = payload.get("queries", [])
+    assert isinstance(raw_queries, list), "queries must be a list."
+    return [
+        query.strip()
+        for query in raw_queries
+        if isinstance(query, str) and query.strip()
+    ]
+
+
+def _recommend_video(
+    config: AppConfig,
+    client,
+    paper: PaperRecord,
+    summary: PaperSummary,
+) -> VideoRecommendation | None:
+    LOGGER.info("Searching YouTube recommendations for %s.", paper.identifier)
+    queries = _build_video_queries(config, client, summary)
+    for query in queries:
+        videos = _youtube_videos_for_query(query)
+        if videos:
+            LOGGER.info(
+                "Selected YouTube video `%s` for %s using query `%s`.",
+                videos[0].title,
+                paper.identifier,
+                query,
+            )
+            return videos[0]
+    LOGGER.info("No short YouTube explainer found for %s.", paper.identifier)
+    return None
 
 
 def _explain_key_concepts(
@@ -769,9 +957,8 @@ def _data_uri(image_bytes: bytes) -> str:
 def _render_summary_sections(
     paper: PaperRecord,
     summary: PaperSummary,
-    page_images: dict[int, bytes],
-    *,
-    include_images: bool,
+    image_sources: dict[int, str],
+    video: VideoRecommendation | None,
 ) -> str:
     authors = ", ".join(summary.authors) if summary.authors else "Authors not recovered"
     concepts_html = "".join(
@@ -799,13 +986,9 @@ def _render_summary_sections(
     visuals_markup: list[str] = []
     for visual in summary.key_visuals:
         image_markup = ""
-        if (
-            include_images
-            and visual.page_number is not None
-            and visual.page_number in page_images
-        ):
+        if visual.page_number is not None and visual.page_number in image_sources:
             image_markup = (
-                f'<img src="{_data_uri(page_images[visual.page_number])}" '
+                f'<img src="{image_sources[visual.page_number]}" '
                 f'alt="{escape(visual.label)}" loading="lazy">'
             )
         page_label = (
@@ -831,6 +1014,20 @@ def _render_summary_sections(
             "No key figures or tables were confidently recovered."
             "</p>"
         )
+    video_markup = ""
+    if video is not None:
+        video_markup = f"""
+      <section class="section">
+        <h2>Watch In Under 15 Minutes</h2>
+        <p>
+          <a href="{escape(video.url)}">{escape(video.title)}</a>
+          {" · "}
+          {escape(video.channel or "Unknown channel")}
+          {" · "}
+          {escape(video.duration_text)}
+        </p>
+      </section>
+    """
     return f"""
       <div class="grid">
         <section class="section">
@@ -889,6 +1086,7 @@ def _render_summary_sections(
           {"".join(visuals_markup)}
         </div>
       </section>
+      {video_markup}
     """
 
 
@@ -896,12 +1094,17 @@ def _render_summary_html(
     paper: PaperRecord,
     summary: PaperSummary,
     page_images: dict[int, bytes],
+    video: VideoRecommendation | None,
 ) -> str:
+    image_sources = {
+        page_number: _data_uri(image_bytes)
+        for page_number, image_bytes in page_images.items()
+    }
     content = _render_summary_sections(
         paper,
         summary,
-        page_images,
-        include_images=True,
+        image_sources,
+        video,
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1101,6 +1304,8 @@ def _render_summary_html(
 def _render_email_html(
     paper: PaperRecord,
     summary: PaperSummary,
+    image_sources: dict[int, str],
+    video: VideoRecommendation | None,
 ) -> str:
     container_style = (
         "max-width:720px;"
@@ -1129,8 +1334,8 @@ def _render_email_html(
     content = _render_summary_sections(
         paper,
         summary,
-        {},
-        include_images=False,
+        image_sources,
+        video,
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1226,15 +1431,44 @@ def _render_email_html(
 """
 
 
-def _send_email(config: AppConfig, paper: PaperRecord, summary: PaperSummary) -> None:
+def _email_inline_images(
+    paper: PaperRecord,
+    page_images: dict[int, bytes],
+) -> tuple[dict[int, str], list[JsonObject]]:
+    paper_slug = paper.identifier.replace("/", "-").replace(".", "-")
+    image_sources: dict[int, str] = {}
+    attachments: list[JsonObject] = []
+    for page_number, image_bytes in sorted(page_images.items()):
+        cid = f"page-{paper_slug}-{page_number}"
+        image_sources[page_number] = f"cid:{cid}"
+        attachments.append(
+            {
+                "content": base64.b64encode(image_bytes).decode(),
+                "filename": f"{paper_slug}-page-{page_number}.png",
+                "content_type": "image/png",
+                "contentId": cid,
+            }
+        )
+    return image_sources, attachments
+
+
+def _send_email(
+    config: AppConfig,
+    paper: PaperRecord,
+    summary: PaperSummary,
+    video: VideoRecommendation | None,
+) -> None:
     LOGGER.info(
         "Sending summary email for %s to %s.", paper.identifier, config.recipient_email
     )
+    page_images = _render_key_visual_pages(paper.pdf_path, summary.key_visuals)
+    image_sources, attachments = _email_inline_images(paper, page_images)
     payload: JsonObject = {
         "from": config.resend_from_email,
         "to": [config.recipient_email],
         "subject": summary.title or paper.identifier,
-        "html": _render_email_html(paper, summary),
+        "html": _render_email_html(paper, summary, image_sources, video),
+        "attachments": attachments,
     }
     if config.resend_reply_to_email:
         payload["reply_to"] = config.resend_reply_to_email
@@ -1278,6 +1512,13 @@ def _summary_from_state(entry: JsonObject, identifier: str) -> PaperSummary:
         takeaways=[],
         key_visuals=[],
     )
+
+
+def _video_from_state(entry: JsonObject) -> VideoRecommendation | None:
+    payload = entry.get("video_recommendation")
+    if isinstance(payload, dict):
+        return VideoRecommendation.from_json(cast(JsonObject, payload))
+    return None
 
 
 @click.command()
@@ -1335,13 +1576,19 @@ def main(
         _download_pdf(paper, force=force_download)
         entry = _paper_state(state, paper.identifier)
         summary: PaperSummary
+        video: VideoRecommendation | None
         if force_summary or not paper.summary_path.exists():
             summary = _summarize_paper(config, bedrock_client, paper)
+            video = _recommend_video(config, bedrock_client, paper, summary)
             page_images = _render_key_visual_pages(paper.pdf_path, summary.key_visuals)
-            html = _render_summary_html(paper, summary, page_images)
+            html = _render_summary_html(paper, summary, page_images, video)
             paper.summary_path.write_text(html, encoding="utf-8")
             entry["summary_title"] = summary.title
             entry["summary_data"] = summary.as_json()
+            if video is not None:
+                entry["video_recommendation"] = video.as_json()
+            else:
+                entry.pop("video_recommendation", None)
             entry["summary_path"] = str(paper.summary_path)
             entry["summary_updated_at"] = _now_iso()
             entry["pdf_path"] = str(paper.pdf_path)
@@ -1352,6 +1599,7 @@ def main(
         else:
             LOGGER.info("Using cached HTML summary for %s.", paper.identifier)
             summary = _summary_from_state(entry, paper.identifier)
+            video = _video_from_state(entry)
             entry.setdefault("summary_path", str(paper.summary_path))
             entry.setdefault("pdf_path", str(paper.pdf_path))
             entry.setdefault("source_urls", sorted(paper.source_urls))
@@ -1366,7 +1614,7 @@ def main(
             LOGGER.info("Skipping email delivery for %s.", paper.identifier)
         elif force_email or not already_emailed:
             try:
-                _send_email(config, paper, summary)
+                _send_email(config, paper, summary, video)
             except RuntimeError as error:
                 entry["email_error"] = str(error)
                 _save_state(config.state_path, state)
