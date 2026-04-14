@@ -50,7 +50,6 @@ type State = dict[str, JsonObject]
 @dataclass(slots=True)
 class AppConfig:
     project_root: Path
-    env_path: Path
     ft_root: Path
     markdown_root: Path
     pdf_dir: Path
@@ -148,7 +147,6 @@ class VideoRecommendation:
     url: str
     channel: str
     duration_text: str
-    query: str
 
     def as_json(self) -> JsonObject:
         return {
@@ -156,7 +154,6 @@ class VideoRecommendation:
             "url": self.url,
             "channel": self.channel,
             "duration_text": self.duration_text,
-            "query": self.query,
         }
 
     @classmethod
@@ -166,7 +163,6 @@ class VideoRecommendation:
             url=_json_string(payload, "url"),
             channel=_json_string(payload, "channel"),
             duration_text=_json_string(payload, "duration_text"),
-            query=_json_string(payload, "query"),
         )
 
 
@@ -315,7 +311,6 @@ def _build_config(project_root: Path, recipient_email: str) -> AppConfig:
     )
     return AppConfig(
         project_root=project_root,
-        env_path=env_path,
         ft_root=ft_root,
         markdown_root=markdown_root,
         pdf_dir=pdf_dir,
@@ -757,7 +752,6 @@ def _youtube_videos_for_query(query: str) -> list[VideoRecommendation]:
                 url=f"https://www.youtube.com/watch?v={video_id}",
                 channel=channel,
                 duration_text=length_text,
-                query=query,
             )
         )
     return videos
@@ -955,7 +949,6 @@ def _data_uri(image_bytes: bytes) -> str:
 
 
 def _render_summary_sections(
-    paper: PaperRecord,
     summary: PaperSummary,
     image_sources: dict[int, str],
     video: VideoRecommendation | None,
@@ -1014,20 +1007,21 @@ def _render_summary_sections(
             "No key figures or tables were confidently recovered."
             "</p>"
         )
-    video_markup = ""
+    concept_video_markup = ""
     if video is not None:
-        video_markup = f"""
-      <section class="section">
-        <h2>Watch In Under 15 Minutes</h2>
-        <p>
-          <a href="{escape(video.url)}">{escape(video.title)}</a>
-          {" · "}
-          {escape(video.channel or "Unknown channel")}
-          {" · "}
-          {escape(video.duration_text)}
-        </p>
-      </section>
-    """
+        concept_video_markup = f"""
+        <article class="concept-card">
+          <h3>Watch In Under 15 Minutes</h3>
+          <p>
+            <a href="{escape(video.url)}">{escape(video.title)}</a>
+          </p>
+          <p class="concept-why">
+            {escape(video.channel or "Unknown channel")}
+            {" · "}
+            {escape(video.duration_text)}
+          </p>
+        </article>
+        """
     return f"""
       <div class="grid">
         <section class="section">
@@ -1045,6 +1039,7 @@ def _render_summary_sections(
         <h2>Key Concepts</h2>
         <div class="concepts">
           {concepts_html}
+          {concept_video_markup}
         </div>
       </section>
 
@@ -1086,7 +1081,6 @@ def _render_summary_sections(
           {"".join(visuals_markup)}
         </div>
       </section>
-      {video_markup}
     """
 
 
@@ -1101,7 +1095,6 @@ def _render_summary_html(
         for page_number, image_bytes in page_images.items()
     }
     content = _render_summary_sections(
-        paper,
         summary,
         image_sources,
         video,
@@ -1139,16 +1132,11 @@ def _render_summary_html(
         margin: 0 auto;
         padding: 56px 24px 80px;
       }}
-      h1, h2, h3 {{
+      h2, h3 {{
         margin: 0;
         color: #171411;
         font-family: "IBM Plex Sans", "Avenir Next", "Segoe UI", sans-serif;
         letter-spacing: -0.02em;
-      }}
-      h1 {{
-        font-size: clamp(2rem, 4vw, 3.6rem);
-        line-height: 1.05;
-        margin-top: 12px;
       }}
       h2 {{
         font-size: 1.2rem;
@@ -1160,40 +1148,12 @@ def _render_summary_html(
       }}
       p {{ margin: 0; color: var(--ink); }}
       a {{ color: var(--accent); }}
-      .eyebrow {{
-        display: inline-flex;
-        gap: 10px;
-        align-items: center;
-        padding: 8px 12px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.65);
-        color: var(--muted);
-        font-family: "IBM Plex Sans", "Avenir Next", sans-serif;
-        font-size: 0.82rem;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-      }}
-      .hero, .section {{
+      .section {{
         backdrop-filter: blur(14px);
         background: var(--card);
         border: 1px solid var(--line);
         border-radius: 28px;
         box-shadow: 0 14px 50px rgba(58, 45, 32, 0.08);
-      }}
-      .hero {{
-        padding: 28px 28px 24px;
-      }}
-      .meta {{
-        margin-top: 20px;
-        display: grid;
-        gap: 10px;
-        color: var(--muted);
-      }}
-      .actions {{
-        display: flex;
-        flex-wrap: wrap;
-        gap: 12px;
-        margin-top: 24px;
       }}
       .top-links {{
         display: flex;
@@ -1304,7 +1264,6 @@ def _render_summary_html(
 def _render_email_html(
     paper: PaperRecord,
     summary: PaperSummary,
-    image_sources: dict[int, str],
     video: VideoRecommendation | None,
 ) -> str:
     container_style = (
@@ -1332,9 +1291,8 @@ def _render_email_html(
         "font:600 14px/1.2 Arial,sans-serif;"
     )
     content = _render_summary_sections(
-        paper,
         summary,
-        image_sources,
+        {},
         video,
     )
     return f"""<!DOCTYPE html>
@@ -1431,25 +1389,12 @@ def _render_email_html(
 """
 
 
-def _email_inline_images(
-    paper: PaperRecord,
-    page_images: dict[int, bytes],
-) -> tuple[dict[int, str], list[JsonObject]]:
-    paper_slug = paper.identifier.replace("/", "-").replace(".", "-")
-    image_sources: dict[int, str] = {}
-    attachments: list[JsonObject] = []
-    for page_number, image_bytes in sorted(page_images.items()):
-        cid = f"page-{paper_slug}-{page_number}"
-        image_sources[page_number] = f"cid:{cid}"
-        attachments.append(
-            {
-                "content": base64.b64encode(image_bytes).decode(),
-                "filename": f"{paper_slug}-page-{page_number}.png",
-                "content_type": "image/png",
-                "contentId": cid,
-            }
-        )
-    return image_sources, attachments
+def _pdf_attachment(paper: PaperRecord) -> JsonObject:
+    return {
+        "content": base64.b64encode(paper.pdf_path.read_bytes()).decode(),
+        "filename": paper.pdf_path.name,
+        "content_type": "application/pdf",
+    }
 
 
 def _send_email(
@@ -1461,14 +1406,12 @@ def _send_email(
     LOGGER.info(
         "Sending summary email for %s to %s.", paper.identifier, config.recipient_email
     )
-    page_images = _render_key_visual_pages(paper.pdf_path, summary.key_visuals)
-    image_sources, attachments = _email_inline_images(paper, page_images)
     payload: JsonObject = {
         "from": config.resend_from_email,
         "to": [config.recipient_email],
         "subject": summary.title or paper.identifier,
-        "html": _render_email_html(paper, summary, image_sources, video),
-        "attachments": attachments,
+        "html": _render_email_html(paper, summary, video),
+        "attachments": [_pdf_attachment(paper)],
     }
     if config.resend_reply_to_email:
         payload["reply_to"] = config.resend_reply_to_email
