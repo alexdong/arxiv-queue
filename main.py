@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -49,8 +49,6 @@ type State = dict[str, JsonObject]
 
 @dataclass(slots=True)
 class AppConfig:
-    project_root: Path
-    ft_root: Path
     markdown_root: Path
     pdf_dir: Path
     summary_dir: Path
@@ -72,8 +70,6 @@ class PaperRecord:
     pdf_url: str
     pdf_path: Path
     summary_path: Path
-    source_files: set[Path] = field(default_factory=set)
-    source_urls: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -260,14 +256,6 @@ def _json_string_list(payload: JsonObject, key: str) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
-def _setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-
 def _load_env_file(env_path: Path) -> None:
     if not env_path.exists():
         LOGGER.info("No .env file found at %s.", env_path)
@@ -285,11 +273,8 @@ def _load_env_file(env_path: Path) -> None:
         os.environ.setdefault(key.strip(), clean_value)
 
 
-def _now_iso() -> str:
-    return datetime.now(tz=UTC).isoformat()
-
-
-def _build_config(project_root: Path, recipient_email: str) -> AppConfig:
+def _build_config(recipient_email: str) -> AppConfig:
+    project_root = Path(__file__).resolve().parent
     env_path = project_root / ".env"
     _load_env_file(env_path)
     ft_root = Path(os.environ.get("FT_BOOKMARKS_DIR", "~/.ft-bookmarks")).expanduser()
@@ -310,8 +295,6 @@ def _build_config(project_root: Path, recipient_email: str) -> AppConfig:
         "global.anthropic.claude-opus-4-6-v1",
     )
     return AppConfig(
-        project_root=project_root,
-        ft_root=ft_root,
         markdown_root=markdown_root,
         pdf_dir=pdf_dir,
         summary_dir=summary_dir,
@@ -335,23 +318,6 @@ def _build_config(project_root: Path, recipient_email: str) -> AppConfig:
             or os.environ.get("AWS_SESSION_TOKEN")
         ),
     )
-
-
-def _ensure_directories(config: AppConfig) -> None:
-    for directory in (
-        config.ft_root,
-        config.markdown_root,
-        config.pdf_dir,
-        config.summary_dir,
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-
-
-def _run_ft_export(config: AppConfig) -> None:
-    for command in (["ft", "sync"], ["ft", "md"]):
-        LOGGER.info("Running `%s`.", " ".join(command))
-        subprocess.run(command, cwd=config.project_root, check=True)
-
 
 def _iter_urls(text: str) -> Iterable[str]:
     for match in ARXIV_URL_RE.findall(text):
@@ -394,7 +360,7 @@ def _discover_papers(config: AppConfig) -> list[PaperRecord]:
             identifier = _extract_arxiv_identifier(url)
             if identifier is None:
                 continue
-            paper = papers.setdefault(
+            papers.setdefault(
                 identifier,
                 PaperRecord(
                     identifier=identifier,
@@ -403,8 +369,6 @@ def _discover_papers(config: AppConfig) -> list[PaperRecord]:
                     summary_path=config.summary_dir / f"{identifier}.html",
                 ),
             )
-            paper.source_files.add(markdown_file)
-            paper.source_urls.add(url)
     LOGGER.info("Discovered %s unique arXiv papers.", len(papers))
     return sorted(papers.values(), key=lambda paper: paper.identifier)
 
@@ -452,15 +416,6 @@ def _save_state(state_path: Path, state: State) -> None:
         json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True),
         encoding="utf-8",
     )
-
-
-def _paper_state(state: State, identifier: str) -> JsonObject:
-    papers = state.setdefault("papers", {})
-    assert isinstance(papers, dict), "State file must contain a `papers` object."
-    entry = papers.setdefault(identifier, {})
-    assert isinstance(entry, dict), "Per-paper state must be a JSON object."
-    return cast(JsonObject, entry)
-
 
 def _bedrock_client(config: AppConfig):
     LOGGER.info(
@@ -757,7 +712,13 @@ def _youtube_videos_for_query(query: str) -> list[VideoRecommendation]:
     return videos
 
 
-def _build_video_queries(config: AppConfig, client, summary: PaperSummary) -> list[str]:
+def _recommend_video(
+    config: AppConfig,
+    client,
+    paper: PaperRecord,
+    summary: PaperSummary,
+) -> VideoRecommendation | None:
+    LOGGER.info("Searching YouTube recommendations for %s.", paper.identifier)
     payload = _call_bedrock_json(
         client=client,
         model_id=config.bedrock_model_id,
@@ -772,21 +733,11 @@ def _build_video_queries(config: AppConfig, client, summary: PaperSummary) -> li
     )
     raw_queries = payload.get("queries", [])
     assert isinstance(raw_queries, list), "queries must be a list."
-    return [
+    queries = [
         query.strip()
         for query in raw_queries
         if isinstance(query, str) and query.strip()
     ]
-
-
-def _recommend_video(
-    config: AppConfig,
-    client,
-    paper: PaperRecord,
-    summary: PaperSummary,
-) -> VideoRecommendation | None:
-    LOGGER.info("Searching YouTube recommendations for %s.", paper.identifier)
-    queries = _build_video_queries(config, client, summary)
     for query in queries:
         videos = _youtube_videos_for_query(query)
         if videos:
@@ -943,11 +894,6 @@ def _render_key_visual_pages(
     document.close()
     return rendered
 
-
-def _data_uri(image_bytes: bytes) -> str:
-    return f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
-
-
 def _render_summary_sections(
     summary: PaperSummary,
     image_sources: dict[int, str],
@@ -1091,7 +1037,7 @@ def _render_summary_html(
     video: VideoRecommendation | None,
 ) -> str:
     image_sources = {
-        page_number: _data_uri(image_bytes)
+        page_number: f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
         for page_number, image_bytes in page_images.items()
     }
     content = _render_summary_sections(
@@ -1388,15 +1334,6 @@ def _render_email_html(
 </html>
 """
 
-
-def _pdf_attachment(paper: PaperRecord) -> JsonObject:
-    return {
-        "content": base64.b64encode(paper.pdf_path.read_bytes()).decode(),
-        "filename": paper.pdf_path.name,
-        "content_type": "application/pdf",
-    }
-
-
 def _send_email(
     config: AppConfig,
     paper: PaperRecord,
@@ -1411,7 +1348,13 @@ def _send_email(
         "to": [config.recipient_email],
         "subject": summary.title or paper.identifier,
         "html": _render_email_html(paper, summary, video),
-        "attachments": [_pdf_attachment(paper)],
+        "attachments": [
+            {
+                "content": base64.b64encode(paper.pdf_path.read_bytes()).decode(),
+                "filename": paper.pdf_path.name,
+                "content_type": "application/pdf",
+            }
+        ],
     }
     if config.resend_reply_to_email:
         payload["reply_to"] = config.resend_reply_to_email
@@ -1433,36 +1376,6 @@ def _send_email(
         raise RuntimeError(
             f"Resend API request failed with {error.code}: {body}"
         ) from error
-
-
-def _summary_from_state(entry: JsonObject, identifier: str) -> PaperSummary:
-    payload = entry.get("summary_data")
-    if isinstance(payload, dict):
-        return PaperSummary.from_json(cast(JsonObject, payload))
-    title = entry.get("summary_title")
-    if not isinstance(title, str):
-        title = identifier
-    return PaperSummary(
-        title=title,
-        authors=[],
-        overview="",
-        core_question="",
-        key_concepts=[],
-        approach="",
-        results="",
-        limitations="",
-        why_it_matters="",
-        takeaways=[],
-        key_visuals=[],
-    )
-
-
-def _video_from_state(entry: JsonObject) -> VideoRecommendation | None:
-    payload = entry.get("video_recommendation")
-    if isinstance(payload, dict):
-        return VideoRecommendation.from_json(cast(JsonObject, payload))
-    return None
-
 
 @click.command()
 @click.option("--skip-sync", is_flag=True, help="Skip `ft sync` and `ft md`.")
@@ -1502,22 +1415,32 @@ def main(
     recipient: str,
 ) -> None:
     """Run the full bookmark-to-summary pipeline."""
-    _setup_logging()
-    project_root = Path(__file__).resolve().parent
-    config = _build_config(project_root, recipient)
-    _ensure_directories(config)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    config = _build_config(recipient)
+    for directory in (config.markdown_root, config.pdf_dir, config.summary_dir):
+        directory.mkdir(parents=True, exist_ok=True)
     if not skip_sync:
-        _run_ft_export(config)
+        for command in (["ft", "sync"], ["ft", "md"]):
+            LOGGER.info("Running `%s`.", " ".join(command))
+            subprocess.run(command, cwd=Path(__file__).resolve().parent, check=True)
     papers = _discover_papers(config)
     if limit is not None:
         papers = papers[:limit]
         LOGGER.info("Limiting run to %s papers.", len(papers))
     state = _load_state(config.state_path)
+    papers_state = state["papers"]
+    assert isinstance(papers_state, dict), "State file must contain a `papers` object."
     bedrock_client = _bedrock_client(config)
     for paper in papers:
         LOGGER.info("Processing %s.", paper.identifier)
         _download_pdf(paper, force=force_download)
-        entry = _paper_state(state, paper.identifier)
+        entry = papers_state.setdefault(paper.identifier, {})
+        assert isinstance(entry, dict), "Per-paper state must be a JSON object."
+        entry = cast(JsonObject, entry)
         summary: PaperSummary
         video: VideoRecommendation | None
         if force_summary or not paper.summary_path.exists():
@@ -1526,31 +1449,36 @@ def main(
             page_images = _render_key_visual_pages(paper.pdf_path, summary.key_visuals)
             html = _render_summary_html(paper, summary, page_images, video)
             paper.summary_path.write_text(html, encoding="utf-8")
-            entry["summary_title"] = summary.title
             entry["summary_data"] = summary.as_json()
             if video is not None:
                 entry["video_recommendation"] = video.as_json()
             else:
                 entry.pop("video_recommendation", None)
-            entry["summary_path"] = str(paper.summary_path)
-            entry["summary_updated_at"] = _now_iso()
-            entry["pdf_path"] = str(paper.pdf_path)
-            entry["source_urls"] = sorted(paper.source_urls)
-            entry["source_files"] = sorted(str(path) for path in paper.source_files)
+            entry["summary_updated_at"] = datetime.now(tz=UTC).isoformat()
             LOGGER.info("Wrote summary HTML to %s.", paper.summary_path)
             _save_state(config.state_path, state)
         else:
             LOGGER.info("Using cached HTML summary for %s.", paper.identifier)
-            summary = _summary_from_state(entry, paper.identifier)
-            video = _video_from_state(entry)
-            entry.setdefault("summary_path", str(paper.summary_path))
-            entry.setdefault("pdf_path", str(paper.pdf_path))
-            entry.setdefault("source_urls", sorted(paper.source_urls))
-            entry.setdefault(
-                "source_files",
-                sorted(str(path) for path in paper.source_files),
+            summary_payload = entry.get("summary_data")
+            assert isinstance(summary_payload, dict), (
+                f"Missing summary_data for {paper.identifier}. "
+                "Regenerate with --force-summary."
             )
-            _save_state(config.state_path, state)
+            summary = PaperSummary.from_json(cast(JsonObject, summary_payload))
+            video_payload = entry.get("video_recommendation")
+            video = (
+                VideoRecommendation.from_json(cast(JsonObject, video_payload))
+                if isinstance(video_payload, dict)
+                else None
+            )
+        for obsolete_key in (
+            "summary_title",
+            "summary_path",
+            "pdf_path",
+            "source_urls",
+            "source_files",
+        ):
+            entry.pop(obsolete_key, None)
         emailed_at = entry.get("emailed_at")
         already_emailed = isinstance(emailed_at, str) and bool(emailed_at)
         if skip_email:
@@ -1562,7 +1490,7 @@ def main(
                 entry["email_error"] = str(error)
                 _save_state(config.state_path, state)
                 raise
-            entry["emailed_at"] = _now_iso()
+            entry["emailed_at"] = datetime.now(tz=UTC).isoformat()
             entry.pop("email_error", None)
             LOGGER.info("Email delivered for %s.", paper.identifier)
         else:
